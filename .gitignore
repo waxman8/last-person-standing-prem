@@ -21,3 +21,9 @@ env/
 *.swp
 *.swo
 .DS_Store
+
+# Claude Code instructions
+CLAUDE.md
+
+# Database backups
+lms.db.*
