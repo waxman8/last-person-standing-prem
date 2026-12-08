@@ -109,6 +109,12 @@ async def login(form_data: OAuth2PasswordRequestForm = Depends(), session: Sessi
 async def read_users_me(current_user: User = Depends(get_current_user)):
     return current_user
 
+@app.post("/refresh-token")
+async def refresh_token(current_user: User = Depends(get_current_user)):
+    """Sliding session: a still-valid token is swapped for a fresh one, so players who visit regularly stay logged in."""
+    access_token = create_access_token(data={"sub": current_user.pin})
+    return {"access_token": access_token, "token_type": "bearer"}
+
 # --- Admin Routes ---
 
 @app.post("/admin/users", response_model=User)

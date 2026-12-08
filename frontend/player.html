@@ -62,9 +62,15 @@
                     <span class="w-2 h-2 bg-orange-500 rounded-full mr-2 animate-pulse"></span>
                     RE-ENTRY PAID
                 </div>
-                <div v-else class="bg-red-100 text-red-800 px-4 py-2 rounded-full font-bold">
+                <div v-else-if="isUserOut" class="bg-red-100 text-red-800 px-4 py-2 rounded-full font-bold">
                     ELIMINATED
                 </div>
+            </div>
+
+            <!-- Status could not be loaded (never treat this as eliminated) -->
+            <div v-if="statusError" class="mb-8 bg-gray-50 border-2 border-gray-200 p-6 rounded-2xl shadow-sm text-center">
+                <p class="text-gray-700 mb-4">{{ statusError }}</p>
+                <button @click="refreshAll" class="bg-blue-600 text-white px-6 py-2 rounded-lg font-bold hover:bg-blue-700 transition">Try again</button>
             </div>
 
             <!-- Pending Status / Payment Urge -->
@@ -248,7 +254,10 @@
                     selectedTeam: '',
                     showPickForm: false,
                     error: '',
-                    pickMsg: ''
+                    pickMsg: '',
+                    statusError: '',
+                    isRefreshing: false,
+                    lastLoadedAt: 0
                 }
             },
             computed: {
@@ -262,7 +271,8 @@
                     return this.myStatus ? this.myStatus.eligible_for_rebuy : false;
                 },
                 isUserOut() {
-                    return this.myStatus ? (!this.myStatus.is_active && !this.myStatus.is_pending) : false;
+                    // Only the server saying OUT means eliminated; a failed or missing status must never show "perished"
+                    return Boolean(this.myStatus && this.myStatus.status === 'OUT');
                 },
                 isUserQueued() {
                     return this.myStatus ? this.myStatus.is_queued : false;
@@ -308,8 +318,15 @@
             },
             async mounted() {
                 if (this.token) {
-                    await this.loadInitial();
+                    await this.refreshAll();
                 }
+                // Mobile browsers restore a frozen tab without reloading it, so reload data when the player comes back
+                document.addEventListener('visibilitychange', () => {
+                    if (document.visibilityState === 'visible') this.onResume();
+                });
+                window.addEventListener('pageshow', (event) => {
+                    if (event.persisted) this.onResume();
+                });
             },
             methods: {
                 async login() {
@@ -320,9 +337,10 @@
                         const res = await fetch('/login', { method: 'POST', body: formData });
                         const data = await res.json();
                         if (res.ok) {
-                            this.token = data.access_token;
-                            localStorage.setItem('token', this.token);
-                            await this.loadInitial();
+                            this.error = '';
+                            this.pin = '';
+                            this.setToken(data.access_token);
+                            await this.refreshAll();
                         } else {
                             this.error = data.detail;
                         }
@@ -330,61 +348,135 @@
                         this.error = "Login failed";
                     }
                 },
-                logout() {
+                setToken(token) {
+                    this.token = token;
+                    localStorage.setItem('token', token);
+                },
+                clearSession() {
                     this.token = null;
+                    this.myStatus = null;
+                    this.statusError = '';
                     localStorage.removeItem('token');
                     localStorage.removeItem('user_profile');
                 },
+                logout() {
+                    this.clearSession();
+                    this.error = '';
+                },
+                handleSessionExpired() {
+                    this.clearSession();
+                    this.error = 'Your session has expired. Please log in again.';
+                },
+                // All authenticated calls go through here: a 401 sends the player back to the PIN screen
+                async api(url, options = {}) {
+                    const headers = { ...(options.headers || {}), 'Authorization': `Bearer ${this.token}` };
+                    const res = await fetch(url, { ...options, headers });
+                    if (res.status === 401) {
+                        this.handleSessionExpired();
+                        const err = new Error('SESSION_EXPIRED');
+                        err.sessionExpired = true;
+                        throw err;
+                    }
+                    return res;
+                },
+                onResume() {
+                    if (!this.token || this.isRefreshing) return;
+                    // Avoid reloading on quick tab switches
+                    if (Date.now() - this.lastLoadedAt < 30000) return;
+                    this.refreshAll();
+                },
+                async refreshAll() {
+                    if (!this.token || this.isRefreshing) return;
+                    this.isRefreshing = true;
+                    try {
+                        // Sliding session: swap a still-valid token for a fresh one
+                        const tokRes = await this.api('/refresh-token', { method: 'POST' });
+                        if (tokRes.ok) {
+                            const tokData = await tokRes.json();
+                            this.setToken(tokData.access_token);
+                        }
+                        await this.loadInitial();
+                    } catch (e) {
+                        if (!e.sessionExpired) {
+                            this.statusError = "Couldn't load your status. Check your connection and try again.";
+                        }
+                    } finally {
+                        this.isRefreshing = false;
+                    }
+                },
                 async loadInitial() {
-                    const headers = { 'Authorization': `Bearer ${this.token}` };
-                    const compRes = await fetch('/public/competitions', { headers });
+                    const compRes = await fetch('/public/competitions');
+                    if (!compRes.ok) throw new Error('competitions');
                     this.competitions = await compRes.json();
                     if (this.competitions.length > 0) {
-                        // Prioritize active competitions, then PL specifically
-                        const active = this.competitions.find(c => c.is_active);
-                        const pl = this.competitions.find(c => c.code === 'PL');
-                        this.selectedCompId = active ? active.id : (pl ? pl.id : this.competitions[0].id);
+                        // Keep the player's selection if it is still offered, otherwise pick the active competition
+                        const stillListed = this.competitions.some(c => c.id === this.selectedCompId);
+                        if (!stillListed || !this.lastLoadedAt) {
+                            const active = this.competitions.find(c => c.is_active);
+                            const pl = this.competitions.find(c => c.code === 'PL');
+                            this.selectedCompId = active ? active.id : (pl ? pl.id : this.competitions[0].id);
+                        }
                     }
                     await this.loadData();
                 },
                 async loadData() {
-                    const headers = { 'Authorization': `Bearer ${this.token}` };
-                    const userRes = await fetch('/me', { headers });
-                    this.user = await userRes.json();
-                    localStorage.setItem('user_profile', JSON.stringify(this.user));
-                    
-                    const fixRes = await fetch(`/fixtures?competition_id=${this.selectedCompId}`, { headers });
-                    this.fixtures = await fixRes.json();
+                    try {
+                        const userRes = await this.api('/me');
+                        if (userRes.ok) {
+                            this.user = await userRes.json();
+                            localStorage.setItem('user_profile', JSON.stringify(this.user));
+                        }
 
-                    const statusRes = await fetch(`/competition-status?competition_id=${this.selectedCompId}`, { headers });
-                    this.myStatus = await statusRes.json();
+                        const fixRes = await this.api(`/fixtures?competition_id=${this.selectedCompId}`);
+                        this.fixtures = fixRes.ok ? await fixRes.json() : [];
 
-                    const standRes = await fetch(`/public/standings?competition_id=${this.selectedCompId}`, { headers });
-                    const standData = await standRes.json();
-                    this.standings = standData.standings;
-                    if (standData.entry_fee) {
-                        this.entryFee = standData.entry_fee;
+                        const statusRes = await this.api(`/competition-status?competition_id=${this.selectedCompId}`);
+                        if (statusRes.ok) {
+                            this.myStatus = await statusRes.json();
+                            this.statusError = '';
+                        } else {
+                            this.myStatus = null;
+                            this.statusError = "Couldn't load your status for this competition. Please try again.";
+                        }
+
+                        const standRes = await fetch(`/public/standings?competition_id=${this.selectedCompId}`);
+                        if (standRes.ok) {
+                            const standData = await standRes.json();
+                            this.standings = standData.standings;
+                            if (standData.entry_fee) {
+                                this.entryFee = standData.entry_fee;
+                            }
+                        }
+
+                        const histRes = await this.api(`/history?competition_id=${this.selectedCompId}`);
+                        this.history = histRes.ok ? await histRes.json() : [];
+
+                        this.pickMsg = '';
+                        this.lastLoadedAt = Date.now();
+                    } catch (e) {
+                        if (!e.sessionExpired) {
+                            this.statusError = "Couldn't load your status. Check your connection and try again.";
+                        }
                     }
-
-                    const histRes = await fetch(`/history?competition_id=${this.selectedCompId}`, { headers });
-                    this.history = await histRes.json();
-                    
-                    this.pickMsg = '';
                 },
                 async submitPick() {
                     if (!this.selectedTeam) return;
-                    const headers = { 'Authorization': `Bearer ${this.token}` };
-                    const res = await fetch(`/picks?team_name=${encodeURIComponent(this.selectedTeam)}&competition_id=${this.selectedCompId}`, { 
-                        method: 'POST', 
-                        headers 
-                    });
-                    const data = await res.json();
-                    if (res.ok) {
-                        this.pickMsg = "Success! Pick saved.";
-                        this.showPickForm = false;
-                        await this.loadData();
-                    } else {
-                        this.pickMsg = "Error: " + data.detail;
+                    try {
+                        const res = await this.api(`/picks?team_name=${encodeURIComponent(this.selectedTeam)}&competition_id=${this.selectedCompId}`, {
+                            method: 'POST'
+                        });
+                        const data = await res.json();
+                        if (res.ok) {
+                            this.pickMsg = "Success! Pick saved.";
+                            this.showPickForm = false;
+                            await this.loadData();
+                        } else {
+                            this.pickMsg = "Error: " + data.detail;
+                        }
+                    } catch (e) {
+                        if (!e.sessionExpired) {
+                            this.pickMsg = "Error: Could not save your pick. Check your connection and try again.";
+                        }
                     }
                 },
                 formatDate(dateStr) {
